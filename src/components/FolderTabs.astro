@@ -35,7 +35,7 @@ const fillV = (isFront: boolean) => (isFront ? '-3,0 28,26 28,195 -3,221' : '0,0
       tabs.map((tab, i) => (
         <li class:list={['tab', { front: i === front }]} style={`--i: ${i}; --z: ${tabs.length - i}`}>
           <a href={tab.href} draggable="false" data-fit={tab.fit ? '' : undefined}>
-            <svg class="shape shape-h" viewBox="0 0 342 46" preserveAspectRatio="none" aria-hidden="true">
+            <svg class="shape shape-h" viewBox="0 0 342 46" preserveAspectRatio="none" aria-hidden="true" data-snow-ledge="0.117 0.883 0.022">
               <polygon points={fillH(i === front)} data-front={fillH(true)} data-back={fillH(false)} />
               <polyline points="0,46 40,1 302,1 342,46" />
             </svg>

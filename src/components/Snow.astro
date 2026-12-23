@@ -3,6 +3,12 @@
  * Festive snowfall over the whole page. Soft white flakes drift down and sway,
  * nearer (bigger) flakes fall faster, and the mouse gently pushes them aside.
  *
+ * Snow also settles. Mark an element with data-snow-ledge and flakes that hit
+ * its top edge pile up there, a little at a time, and stay for the visit (they
+ * survive going to another page and back). The value lists the ledges as
+ * "left right top" fractions of the element's box, comma separated; an empty
+ * value means the whole top edge. The pile follows the element if it moves.
+ *
  * It only falls in season (1 December to 6 January) unless the URL has ?snow
  * (force on) or ?snow=off (force off). Never with reduced motion, never in the
  * hidden preview frames the home page loads, and it pauses in background tabs.
@@ -62,12 +68,82 @@
       push: number; // sideways nudge from the pointer, decays
     };
 
+    /** A ledge snow can settle on. Pile heights are kept per column, in px. */
+    type Ledge = {
+      key: string;
+      el: Element;
+      x0: number;
+      x1: number;
+      y: number;
+      cols: Float32Array;
+      lump: Float32Array; // how deep a full pile gets along the ledge, 0..1
+      // Where the ledge is this frame, in viewport px.
+      left: number;
+      right: number;
+      top: number;
+      visible: boolean;
+    };
+
+    const COLS = 120; // columns per ledge, whatever its width
+    const STORE = 'snow-ledges';
+
     let width = 0;
     let height = 0;
     let flakes: Flake[] = [];
     let frame = 0;
     let last = 0;
+    let maxDepth = 0; // tallest a pile gets, px; set on resize
     const pointer = { x: -9999, y: -9999, vx: 0 };
+
+    // Read the ledges, and any snow already on them from earlier in the visit.
+    // Piles are saved as a fraction of the tallest pile, so they still fit if
+    // the window has changed size; resize() scales them to px.
+    let saved: Record<string, number[]> = {};
+    try {
+      saved = JSON.parse(sessionStorage.getItem(STORE) ?? '{}');
+    } catch {}
+    const ledges: Ledge[] = [];
+    document.querySelectorAll('[data-snow-ledge]').forEach((el, n) => {
+      const spec = el.getAttribute('data-snow-ledge')?.trim() || '0 1 0';
+      spec.split(',').forEach((part, m) => {
+        const [x0, x1, y] = part.trim().split(/\s+/).map(Number);
+        const key = `${location.pathname}:${n}:${m}`;
+        const cols = new Float32Array(COLS);
+        if (saved[key]?.length === COLS) cols.set(saved[key]);
+        // Two slow waves with fixed seeds, so a full pile has drifts and dips
+        // and looks the same every visit.
+        const lump = new Float32Array(COLS);
+        const seed = n * 7.3 + m * 3.1;
+        for (let i = 0; i < COLS; i++) {
+          const u = i / COLS;
+          lump[i] =
+            0.72 +
+            0.18 * Math.sin(u * 9.4 + seed) +
+            0.1 * Math.sin(u * 23 + seed * 2.7);
+        }
+        ledges.push({ key, el, x0, x1, y, cols, lump, left: 0, right: 0, top: 0, visible: false });
+      });
+    });
+
+    const save = () => {
+      if (!ledges.length || !maxDepth) return;
+      for (const l of ledges) {
+        saved[l.key] = Array.from(l.cols, (h) => Math.round((h / maxDepth) * 1000) / 1000);
+      }
+      try {
+        sessionStorage.setItem(STORE, JSON.stringify(saved));
+      } catch {}
+    };
+
+    const place = () => {
+      for (const l of ledges) {
+        const box = l.el.getBoundingClientRect();
+        l.visible = box.width > 0 && box.height > 0;
+        l.left = box.left + box.width * l.x0;
+        l.right = box.left + box.width * l.x1;
+        l.top = box.top + box.height * l.y;
+      }
+    };
 
     const make = (anywhere: boolean): Flake => {
       // Most flakes are small and far away; a few are big and close.
@@ -98,6 +174,82 @@
       const count = Math.min(160, Math.round((width * height) / 7500));
       while (flakes.length < count) flakes.push(make(true));
       flakes.length = count;
+
+      // Piles top out at about 1.2% of the screen width (4 to 18px). On the
+      // first call the piles are still fractions; after that, rescale them.
+      const next = Math.max(4, Math.min(18, width * 0.012));
+      const ratio = maxDepth ? next / maxDepth : next;
+      maxDepth = next;
+      for (const l of ledges) for (let i = 0; i < COLS; i++) l.cols[i] *= ratio;
+    };
+
+    /** Let a pile slump: soft lumps, no cliffs, rounded ends, never too deep. */
+    const relax = (l: Ledge, colW: number, from: number, to: number) => {
+      const a = l.cols;
+      const lo = Math.max(1, from);
+      const hi = Math.min(COLS - 2, to);
+      // Blur the area the flake hit so it spreads like powder.
+      for (let pass = 0; pass < 2; pass++) {
+        let prev = a[lo - 1];
+        for (let i = lo; i <= hi; i++) {
+          const here = a[i];
+          a[i] = prev * 0.25 + here * 0.5 + a[i + 1] * 0.25;
+          prev = here;
+        }
+      }
+      // Then let anything steeper than a gentle slope slide downhill.
+      const slope = colW * 0.45;
+      for (let pass = 0; pass < 3; pass++) {
+        for (let i = 0; i < COLS - 1; i++) {
+          const d = a[i] - a[i + 1];
+          if (Math.abs(d) <= slope) continue;
+          const move = ((Math.abs(d) - slope) / 2) * Math.sign(d);
+          a[i] -= move;
+          a[i + 1] += move;
+        }
+      }
+      for (let i = 0; i < COLS; i++) {
+        // A full pile is lumpy, and rounds off over the corners like a cap.
+        const edge = Math.min(i + 0.5, COLS - 0.5 - i) * colW;
+        const round = Math.sqrt(Math.min(1, edge / (maxDepth * 2.5)));
+        const cap = maxDepth * l.lump[i] * round + 1;
+        if (a[i] > cap) a[i] = cap;
+      }
+    };
+
+    /** Drop a flake's worth of snow on a ledge at viewport x. */
+    const settle = (l: Ledge, x: number, r: number) => {
+      const colW = (l.right - l.left) / COLS;
+      const c = Math.floor((x - l.left) / colW);
+      // Spread the flake over a few columns so it lands as a soft lump.
+      const reach = Math.max(1, Math.round((r * 2.2) / colW));
+      const area = Math.PI * r * r * 1.8;
+      for (let k = -reach; k <= reach; k++) {
+        const i = c + k;
+        if (i < 0 || i >= COLS) continue;
+        const w = 1 - Math.abs(k) / (reach + 1);
+        l.cols[i] += (area * w) / (colW * (reach + 1));
+      }
+      relax(l, colW, c - reach - 3, c + reach + 3);
+    };
+
+    const drawPile = (l: Ledge) => {
+      const colW = (l.right - l.left) / COLS;
+      if (!l.cols.some((h) => h > 0.4)) return;
+      ctx.beginPath();
+      ctx.moveTo(l.left, l.top + 1);
+      ctx.lineTo(l.left, l.top - l.cols[0]);
+      // A smooth curve through the middle of each column.
+      for (let i = 0; i < COLS - 1; i++) {
+        const x = l.left + (i + 0.5) * colW;
+        const y = l.top - l.cols[i];
+        const ny = l.top - l.cols[i + 1];
+        ctx.quadraticCurveTo(x, y, x + colW / 2, (y + ny) / 2);
+      }
+      ctx.lineTo(l.right, l.top - l.cols[COLS - 1]);
+      ctx.lineTo(l.right, l.top + 1);
+      ctx.closePath();
+      ctx.fill();
     };
 
     const draw = (now: number) => {
@@ -107,8 +259,20 @@
       ctx.clearRect(0, 0, width, height);
       ctx.fillStyle = '#fff';
 
+      // Settled snow first, with a soft shadow so it reads on white too.
+      if (ledges.length) {
+        place();
+        ctx.save();
+        ctx.shadowColor = 'rgba(138, 74, 116, 0.2)';
+        ctx.shadowBlur = 3;
+        ctx.shadowOffsetY = 1;
+        for (const l of ledges) if (l.visible) drawPile(l);
+        ctx.restore();
+      }
+
       for (let i = 0; i < flakes.length; i++) {
         const f = flakes[i];
+        const prevY = f.y;
         f.y += f.vy * dt;
         f.phase += f.freq * dt;
 
@@ -125,6 +289,23 @@
 
         const x = f.x + Math.sin(f.phase + t * 0.3) * f.sway;
         if (f.y - f.r > height || x < -40 || x > width + 40) {
+          flakes[i] = make(false);
+          continue;
+        }
+
+        // Did it just land on a ledge, or on the snow already there?
+        let landed = false;
+        for (const l of ledges) {
+          if (!l.visible || x < l.left || x >= l.right) continue;
+          const c = Math.floor(((x - l.left) / (l.right - l.left)) * COLS);
+          const surface = l.top - l.cols[c];
+          if (prevY + f.r <= surface + 1 && f.y + f.r >= surface) {
+            settle(l, x, f.r);
+            landed = true;
+            break;
+          }
+        }
+        if (landed) {
           flakes[i] = make(false);
           continue;
         }
@@ -167,9 +348,13 @@
     document.addEventListener('pointerleave', () => {
       pointer.x = pointer.y = -9999;
     });
-    document.addEventListener('visibilitychange', () =>
-      document.hidden ? stop() : start(),
-    );
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        save();
+        stop();
+      } else start();
+    });
+    window.addEventListener('pagehide', save);
     calm.addEventListener('change', () => {
       if (calm.matches) {
         stop();
