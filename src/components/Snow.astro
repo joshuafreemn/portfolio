@@ -1,0 +1,386 @@
+---
+/**
+ * Festive snowfall over the whole page. Soft white flakes drift down and sway,
+ * nearer (bigger) flakes fall faster, and the mouse gently pushes them aside.
+ *
+ * Snow also settles. Mark an element with data-snow-ledge and flakes that hit
+ * its top edge pile up there, a little at a time, and stay for the visit (they
+ * survive going to another page and back). The value lists the ledges as
+ * "left right top" fractions of the element's box, comma separated; an empty
+ * value means the whole top edge. Two more optional numbers give the radius of
+ * the ledge's left and right corners, as fractions of the element's width, so
+ * the snow follows the curve instead of sticking out past it. The pile follows the element if it moves.
+ *
+ * It only falls in season (1 December to 6 January) unless the URL has ?snow
+ * (force on) or ?snow=off (force off). Never with reduced motion, never in the
+ * hidden preview frames the home page loads, and it pauses in background tabs.
+ * The canvas ignores the pointer, so nothing underneath stops working.
+ */
+---
+
+<canvas class="snow" aria-hidden="true"></canvas>
+
+<style>
+  .snow {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 9999;
+    /* Stays put while the folder sheet slides between pages. */
+    view-transition-name: snow;
+    opacity: 0;
+    transition: opacity 1.2s ease;
+  }
+
+  .snow.on {
+    opacity: 1;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .snow {
+      display: none;
+    }
+  }
+</style>
+
+<script>
+  const canvas = document.querySelector<HTMLCanvasElement>('canvas.snow');
+  const params = new URLSearchParams(location.search);
+  const forced = params.get('snow');
+  const today = new Date();
+  const inSeason =
+    today.getMonth() === 11 || (today.getMonth() === 0 && today.getDate() <= 6);
+  const wanted = forced === null ? inSeason : forced !== 'off' && forced !== '0';
+  const calm = matchMedia('(prefers-reduced-motion: reduce)');
+  const framed = window.self !== window.top;
+  const ctx = canvas?.getContext('2d');
+
+  if (canvas && ctx && wanted && !framed && !calm.matches) {
+    type Flake = {
+      x: number;
+      y: number;
+      r: number; // radius in CSS pixels
+      vy: number; // fall speed, px per second
+      sway: number; // sway amplitude, px
+      phase: number;
+      freq: number;
+      alpha: number;
+      push: number; // sideways nudge from the pointer, decays
+    };
+
+    /** A ledge snow can settle on. Pile heights are kept per column, in px. */
+    type Ledge = {
+      key: string;
+      el: Element;
+      x0: number;
+      x1: number;
+      rl: number; // corner radii, fractions of the element's width
+      rr: number;
+      rL: number; // the same, in px this frame
+      rR: number;
+      y: number;
+      cols: Float32Array;
+      lump: Float32Array; // how deep a full pile gets along the ledge, 0..1
+      // Where the ledge is this frame, in viewport px.
+      left: number;
+      right: number;
+      top: number;
+      visible: boolean;
+    };
+
+    const COLS = 120; // columns per ledge, whatever its width
+    const STORE = 'snow-ledges';
+
+    let width = 0;
+    let height = 0;
+    let flakes: Flake[] = [];
+    let frame = 0;
+    let last = 0;
+    let maxDepth = 0; // tallest a pile gets, px; set on resize
+    const pointer = { x: -9999, y: -9999, vx: 0 };
+
+    // Read the ledges, and any snow already on them from earlier in the visit.
+    // Piles are saved as a fraction of the tallest pile, so they still fit if
+    // the window has changed size; resize() scales them to px.
+    let saved: Record<string, number[]> = {};
+    try {
+      saved = JSON.parse(sessionStorage.getItem(STORE) ?? '{}');
+    } catch {}
+    const ledges: Ledge[] = [];
+    document.querySelectorAll('[data-snow-ledge]').forEach((el, n) => {
+      const spec = el.getAttribute('data-snow-ledge')?.trim() || '0 1 0';
+      spec.split(',').forEach((part, m) => {
+        const [x0, x1, y, rl = 0, rr = 0] = part.trim().split(/\s+/).map(Number);
+        const key = `${location.pathname}:${n}:${m}`;
+        const cols = new Float32Array(COLS);
+        if (saved[key]?.length === COLS) cols.set(saved[key]);
+        // Two slow waves with fixed seeds, so a full pile has drifts and dips
+        // and looks the same every visit.
+        const lump = new Float32Array(COLS);
+        const seed = n * 7.3 + m * 3.1;
+        for (let i = 0; i < COLS; i++) {
+          const u = i / COLS;
+          lump[i] =
+            0.72 +
+            0.18 * Math.sin(u * 9.4 + seed) +
+            0.1 * Math.sin(u * 23 + seed * 2.7);
+        }
+        ledges.push({
+          key, el, x0, x1, y, rl, rr, cols, lump,
+          rL: 0, rR: 0, left: 0, right: 0, top: 0, visible: false,
+        });
+      });
+    });
+
+    const save = () => {
+      if (!ledges.length || !maxDepth) return;
+      for (const l of ledges) {
+        saved[l.key] = Array.from(l.cols, (h) => Math.round((h / maxDepth) * 1000) / 1000);
+      }
+      try {
+        sessionStorage.setItem(STORE, JSON.stringify(saved));
+      } catch {}
+    };
+
+    const place = () => {
+      for (const l of ledges) {
+        const box = l.el.getBoundingClientRect();
+        l.visible = box.width > 0 && box.height > 0;
+        l.left = box.left + box.width * l.x0;
+        l.right = box.left + box.width * l.x1;
+        l.top = box.top + box.height * l.y;
+        l.rL = box.width * l.rl;
+        l.rR = box.width * l.rr;
+      }
+    };
+
+    /** Where the ledge's surface is at viewport x: flat, curving down at the corners. */
+    const base = (l: Ledge, x: number) => {
+      const fromLeft = x - l.left;
+      const fromRight = l.right - x;
+      let drop = 0;
+      if (fromLeft < l.rL) drop = l.rL - Math.sqrt(l.rL ** 2 - (l.rL - fromLeft) ** 2);
+      else if (fromRight < l.rR) drop = l.rR - Math.sqrt(l.rR ** 2 - (l.rR - fromRight) ** 2);
+      return l.top + drop;
+    };
+
+    const make = (anywhere: boolean): Flake => {
+      // Most flakes are small and far away; a few are big and close.
+      const depth = Math.random() ** 2;
+      const r = 1.2 + depth * 3.2;
+      return {
+        x: Math.random() * width,
+        y: anywhere ? Math.random() * height : -r * 2 - Math.random() * 40,
+        r,
+        vy: 18 + depth * 46 + Math.random() * 8,
+        sway: 6 + Math.random() * 18,
+        phase: Math.random() * Math.PI * 2,
+        freq: 0.4 + Math.random() * 0.8,
+        alpha: 0.45 + depth * 0.5,
+        push: 0,
+      };
+    };
+
+    const resize = () => {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      width = window.innerWidth;
+      height = window.innerHeight;
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      // About one flake per 7,500 square pixels: a light flurry, capped for
+      // big screens so it never gets in the way of the work.
+      const count = Math.min(160, Math.round((width * height) / 7500));
+      while (flakes.length < count) flakes.push(make(true));
+      flakes.length = count;
+
+      // Piles top out at about 1.2% of the screen width (4 to 18px). On the
+      // first call the piles are still fractions; after that, rescale them.
+      const next = Math.max(4, Math.min(18, width * 0.012));
+      const ratio = maxDepth ? next / maxDepth : next;
+      maxDepth = next;
+      for (const l of ledges) for (let i = 0; i < COLS; i++) l.cols[i] *= ratio;
+    };
+
+    /** Let a pile slump: soft lumps, no cliffs, rounded ends, never too deep. */
+    const relax = (l: Ledge, colW: number, from: number, to: number) => {
+      const a = l.cols;
+      const lo = Math.max(1, from);
+      const hi = Math.min(COLS - 2, to);
+      // Blur the area the flake hit so it spreads like powder.
+      for (let pass = 0; pass < 2; pass++) {
+        let prev = a[lo - 1];
+        for (let i = lo; i <= hi; i++) {
+          const here = a[i];
+          a[i] = prev * 0.25 + here * 0.5 + a[i + 1] * 0.25;
+          prev = here;
+        }
+      }
+      // Then let anything steeper than a gentle slope slide downhill.
+      const slope = colW * 0.45;
+      for (let pass = 0; pass < 3; pass++) {
+        for (let i = 0; i < COLS - 1; i++) {
+          const d = a[i] - a[i + 1];
+          if (Math.abs(d) <= slope) continue;
+          const move = ((Math.abs(d) - slope) / 2) * Math.sign(d);
+          a[i] -= move;
+          a[i + 1] += move;
+        }
+      }
+      for (let i = 0; i < COLS; i++) {
+        // A full pile is lumpy, and rounds off over the corners like a cap.
+        const edge = Math.min(i + 0.5, COLS - 0.5 - i) * colW;
+        const round = Math.sqrt(Math.min(1, edge / (maxDepth * 2.5)));
+        const cap = maxDepth * l.lump[i] * round + 1;
+        if (a[i] > cap) a[i] = cap;
+      }
+    };
+
+    /** Drop a flake's worth of snow on a ledge at viewport x. */
+    const settle = (l: Ledge, x: number, r: number) => {
+      const colW = (l.right - l.left) / COLS;
+      const c = Math.floor((x - l.left) / colW);
+      // Spread the flake over a few columns so it lands as a soft lump.
+      const reach = Math.max(1, Math.round((r * 2.2) / colW));
+      const area = Math.PI * r * r * 1.8;
+      for (let k = -reach; k <= reach; k++) {
+        const i = c + k;
+        if (i < 0 || i >= COLS) continue;
+        const w = 1 - Math.abs(k) / (reach + 1);
+        l.cols[i] += (area * w) / (colW * (reach + 1));
+      }
+      relax(l, colW, c - reach - 3, c + reach + 3);
+    };
+
+    const drawPile = (l: Ledge) => {
+      const colW = (l.right - l.left) / COLS;
+      if (!l.cols.some((h) => h > 0.4)) return;
+      const yAt = (i: number) => base(l, l.left + (i + 0.5) * colW) - l.cols[i];
+      ctx.beginPath();
+      ctx.moveTo(l.left, base(l, l.left));
+      ctx.lineTo(l.left, base(l, l.left) - l.cols[0]);
+      // A smooth curve through the middle of each column.
+      for (let i = 0; i < COLS - 1; i++) {
+        const x = l.left + (i + 0.5) * colW;
+        ctx.quadraticCurveTo(x, yAt(i), x + colW / 2, (yAt(i) + yAt(i + 1)) / 2);
+      }
+      ctx.lineTo(l.right, base(l, l.right) - l.cols[COLS - 1]);
+      // Back along the ledge itself, a pixel inside it so no seam shows.
+      for (let i = COLS; i >= 0; i--) {
+        const x = l.left + i * colW;
+        ctx.lineTo(x, base(l, x) + 1);
+      }
+      ctx.closePath();
+      ctx.fill();
+    };
+
+    const draw = (now: number) => {
+      const dt = Math.min((now - last) / 1000, 0.05);
+      last = now;
+      const t = now / 1000;
+      ctx.clearRect(0, 0, width, height);
+      ctx.fillStyle = '#fff';
+
+      // Settled snow first, so falling flakes pass in front of it.
+      if (ledges.length) {
+        place();
+        for (const l of ledges) if (l.visible) drawPile(l);
+      }
+
+      for (let i = 0; i < flakes.length; i++) {
+        const f = flakes[i];
+        const prevY = f.y;
+        f.y += f.vy * dt;
+        f.phase += f.freq * dt;
+
+        // Flakes near the pointer drift away from it, in the direction it moves.
+        const dx = f.x - pointer.x;
+        const dy = f.y - pointer.y;
+        const d2 = dx * dx + dy * dy;
+        if (d2 < 9000) {
+          const k = 1 - Math.sqrt(d2) / 95;
+          f.push += (Math.sign(dx) * 40 + pointer.vx * 0.15) * k * dt * 4;
+        }
+        f.push *= 1 - Math.min(dt * 1.6, 1);
+        f.x += f.push * dt;
+
+        const x = f.x + Math.sin(f.phase + t * 0.3) * f.sway;
+        if (f.y - f.r > height || x < -40 || x > width + 40) {
+          flakes[i] = make(false);
+          continue;
+        }
+
+        // Did it just land on a ledge, or on the snow already there?
+        let landed = false;
+        for (const l of ledges) {
+          if (!l.visible || x < l.left || x >= l.right) continue;
+          const c = Math.floor(((x - l.left) / (l.right - l.left)) * COLS);
+          const surface = base(l, x) - l.cols[c];
+          if (prevY + f.r <= surface + 1 && f.y + f.r >= surface) {
+            settle(l, x, f.r);
+            landed = true;
+            break;
+          }
+        }
+        if (landed) {
+          flakes[i] = make(false);
+          continue;
+        }
+
+        ctx.globalAlpha = f.alpha;
+        ctx.beginPath();
+        ctx.arc(x, f.y, f.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+      pointer.vx *= 0.9;
+      frame = requestAnimationFrame(draw);
+    };
+
+    const start = () => {
+      if (frame) return;
+      last = performance.now();
+      frame = requestAnimationFrame(draw);
+    };
+    const stop = () => {
+      cancelAnimationFrame(frame);
+      frame = 0;
+    };
+
+    resize();
+    start();
+    requestAnimationFrame(() => canvas.classList.add('on'));
+
+    window.addEventListener('resize', resize);
+    window.addEventListener(
+      'pointermove',
+      (e) => {
+        if (e.pointerType !== 'mouse') return;
+        pointer.vx = pointer.x < -9000 ? 0 : e.clientX - pointer.x;
+        pointer.x = e.clientX;
+        pointer.y = e.clientY;
+      },
+      { passive: true },
+    );
+    document.addEventListener('pointerleave', () => {
+      pointer.x = pointer.y = -9999;
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        save();
+        stop();
+      } else start();
+    });
+    window.addEventListener('pagehide', save);
+    calm.addEventListener('change', () => {
+      if (calm.matches) {
+        stop();
+        canvas.remove();
+      }
+    });
+  } else {
+    canvas?.remove();
+  }
+</script>
